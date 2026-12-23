@@ -7,15 +7,13 @@ from app.api.messages import router as messages_router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    print("Database + Redis connected!")
     yield
     await close_db()
-    print("Shutting down...")
 
 app = FastAPI(
     title="PulseQueue",
-    description="Distributed Message Queue & Analytics Platform",
-    version="1.0.0",
+    description="Kafka-inspired message queue on PostgreSQL",
+    version="2.0.0",
     lifespan=lifespan
 )
 

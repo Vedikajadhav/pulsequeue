@@ -1,86 +1,73 @@
+import os
+
 import asyncpg
 import redis.asyncio as aioredis
-import os
 from dotenv import load_dotenv
 
 load_dotenv()
 
-DB_URL = os.getenv("DATABASE_URL")
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS topics (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT UNIQUE NOT NULL,
+    partition_count INTEGER NOT NULL DEFAULT 1 CHECK (partition_count > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
-pool = None
-redis_client = None
+CREATE TABLE IF NOT EXISTS messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    seq BIGSERIAL,
+    topic_id UUID NOT NULL REFERENCES topics(id),
+    partition_num INTEGER NOT NULL,
+    payload JSONB NOT NULL,
+    idempotency_key TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (topic_id, idempotency_key)
+);
 
-async def get_db_pool():
-    return await asyncpg.create_pool(DB_URL)
+CREATE TABLE IF NOT EXISTS consumer_groups (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    topic_id UUID NOT NULL REFERENCES topics(id),
+    group_name TEXT NOT NULL,
+    UNIQUE (topic_id, group_name)
+);
 
-async def create_schema(conn):
-    await conn.execute("""
-        CREATE TABLE IF NOT EXISTS topics (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            name TEXT UNIQUE NOT NULL,
-            partition_count INTEGER DEFAULT 1,
-            retention_ttl_s INTEGER DEFAULT 86400,
-            created_at TIMESTAMPTZ DEFAULT NOW()
-        );
+-- One row per (group, message): each group tracks its own progress.
+CREATE TABLE IF NOT EXISTS deliveries (
+    group_id UUID NOT NULL REFERENCES consumer_groups(id),
+    message_id UUID NOT NULL REFERENCES messages(id),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'processing', 'consumed', 'dead')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    visible_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    receipt UUID,
+    last_error TEXT,
+    PRIMARY KEY (group_id, message_id)
+);
 
-        CREATE TABLE IF NOT EXISTS messages (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            topic_id UUID REFERENCES topics(id),
-            partition_num INTEGER DEFAULT 0,
-            payload TEXT,
-            idempotency_key TEXT UNIQUE,
-            status TEXT DEFAULT 'pending',
-            retry_count INTEGER DEFAULT 0,
-            retry_after TIMESTAMPTZ DEFAULT NULL,
-            created_at TIMESTAMPTZ DEFAULT NOW()
-        );
+CREATE INDEX IF NOT EXISTS deliveries_claimable
+    ON deliveries (group_id, visible_at)
+    WHERE status IN ('pending', 'processing');
+"""
 
-        CREATE TABLE IF NOT EXISTS consumer_groups (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            topic_id UUID REFERENCES topics(id),
-            group_name TEXT NOT NULL,
-            created_at TIMESTAMPTZ DEFAULT NOW(),
-            UNIQUE(topic_id, group_name)
-        );
+pool: asyncpg.Pool | None = None
+redis_client: aioredis.Redis | None = None
 
-        CREATE TABLE IF NOT EXISTS offsets (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            group_id UUID REFERENCES consumer_groups(id),
-            partition_num INTEGER DEFAULT 0,
-            last_message_id UUID,
-            updated_at TIMESTAMPTZ DEFAULT NOW(),
-            UNIQUE(group_id, partition_num)
-        );
 
-        CREATE TABLE IF NOT EXISTS dead_letters (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            message_id UUID REFERENCES messages(id),
-            error_reason TEXT,
-            created_at TIMESTAMPTZ DEFAULT NOW()
-        );
-    """)
-
-async def init_db():
+async def init_db() -> None:
     global pool, redis_client
-    pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        await create_schema(conn)
-    redis_client = await aioredis.from_url(
-        REDIS_URL,
-        encoding="utf-8",
-        decode_responses=True
+    pool = await asyncpg.create_pool(os.environ["DATABASE_URL"])
+    async with pool.acquire() as conn, conn.transaction():
+        # Stops two app instances from creating the schema at the same time.
+        await conn.execute("SELECT pg_advisory_xact_lock(727001)")
+        await conn.execute(SCHEMA)
+    redis_client = aioredis.from_url(
+        os.getenv("REDIS_URL", "redis://localhost:6379"), decode_responses=True
     )
 
-async def close_db():
-    global pool, redis_client
+
+async def close_db() -> None:
     if pool:
         await pool.close()
     if redis_client:
         await redis_client.aclose()
-
-async def get_pool():
-    return pool
-
-async def get_redis():
-    return redis_client

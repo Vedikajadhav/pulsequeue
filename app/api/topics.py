@@ -1,34 +1,32 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from app.core.database import get_pool
+from pydantic import BaseModel, Field
+
+from app.core import database
 
 router = APIRouter()
 
-class TopicCreate(BaseModel):
-    name: str
-    partition_count: int = 1
-    retention_ttl_s: int = 86400
 
-@router.post("/topics")
+class TopicCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._-]+$")
+    partition_count: int = Field(1, ge=1, le=64)
+
+
+@router.post("/topics", status_code=201)
 async def create_topic(topic: TopicCreate):
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        existing = await conn.fetchrow(
-            "SELECT id FROM topics WHERE name = $1", topic.name
-        )
-        if existing:
-            raise HTTPException(status_code=400, detail="Topic already exists")
-        
-        row = await conn.fetchrow(
-            """INSERT INTO topics (name, partition_count, retention_ttl_s)
-               VALUES ($1, $2, $3) RETURNING id, name, partition_count""",
-            topic.name, topic.partition_count, topic.retention_ttl_s
-        )
-        return {"id": str(row["id"]), "name": row["name"], "partition_count": row["partition_count"]}
+    row = await database.pool.fetchrow(
+        """INSERT INTO topics (name, partition_count) VALUES ($1, $2)
+           ON CONFLICT (name) DO NOTHING
+           RETURNING id, name, partition_count""",
+        topic.name, topic.partition_count,
+    )
+    if row is None:
+        raise HTTPException(409, "Topic already exists")
+    return dict(row)
+
 
 @router.get("/topics")
 async def list_topics():
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, name, partition_count, created_at FROM topics")
-        return [{"id": str(r["id"]), "name": r["name"], "partition_count": r["partition_count"]} for r in rows]
+    rows = await database.pool.fetch(
+        "SELECT id, name, partition_count FROM topics ORDER BY name"
+    )
+    return [dict(r) for r in rows]
