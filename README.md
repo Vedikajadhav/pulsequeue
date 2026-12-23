@@ -1,107 +1,80 @@
-# PulseQueue 🚀
+# PulseQueue
 
-A production-grade distributed message queue system built with FastAPI, PostgreSQL, and Redis — supporting topic-based pub/sub, consumer groups, idempotent publishing, exponential backoff retries, and dead letter queues.
-## Architecture
-
-```
-┌──────────┐     ┌─────────────────┐     ┌──────────────────┐
-│ Producer │────▶│   FastAPI API   │────▶│   PostgreSQL     │
-└──────────┘     └────────┬────────┘     │                  │
-                          │              │  topics          │
-┌──────────┐              │              │  messages        │
-│ Consumer │────▶         │              │  consumer_groups │
-└──────────┘              │              │  offsets         │
-                          ▼              │  dead_letters    │
-                  ┌───────────────┐      └──────────────────┘
-                  │     Redis     │
-                  │               │
-                  │  topic cache  │
-                  │  group cache  │
-                  │ offset cache  │
-                  └───────────────┘
-```
-
+A Kafka-inspired message queue built with FastAPI, PostgreSQL and Redis.
+It is a learning project: a single PostgreSQL database is the source of truth.
 
 ## Features
 
-- **Topic-based Pub/Sub** — Create topics with configurable partitions
-- **Idempotent Publishing** — Duplicate messages rejected via idempotency key
-- **Consumer Groups** — Multiple independent consumers per topic
-- **SKIP LOCKED** — Concurrent-safe message dequeue (no double processing)
-- **Redis Cache-Aside** — Hot path optimization for topic/group/offset lookups
-- **Exponential Backoff Retry** — Failed messages retry at 2s, 4s intervals
-- **Dead Letter Queue** — Messages exceeding 3 retries moved to DLQ
-- **Docker Compose** — One command spins up FastAPI + PostgreSQL + Redis
+- Topics with stable key-based partition assignment
+- Consumer groups: every group receives every message
+- Concurrent consumers within a group, using `FOR UPDATE SKIP LOCKED`
+- Visibility timeout: messages from crashed consumers are redelivered
+- Retries with exponential backoff (2s, 4s), then dead letter after 3 attempts
+- Idempotent publishing per topic
+- Redis cache-aside for consumer group lookup, with PostgreSQL fallback
 
-## Tech Stack
+## Architecture
 
-| Layer | Technology |
-|-------|------------|
-| API | FastAPI + uvicorn |
-| Database | PostgreSQL 15 |
-| Cache | Redis 7 |
-| Driver | asyncpg |
-| Containerization | Docker Compose |
+```mermaid
+flowchart LR
+    P[Producer] --> A[FastAPI]
+    C[Consumer] <--> A
+    A <--> DB[(PostgreSQL)]
+    A <--> R[(Redis cache)]
+```
 
-## Quick Start
+## Message lifecycle (per consumer group)
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> processing: consume
+    processing --> consumed: ack success
+    processing --> pending: ack failure (backoff)
+    processing --> processing: timeout, claimed again
+    processing --> dead: attempts exhausted
+```
+
+## Design decisions
+
+| Decision | Reason | Trade-off |
+|---|---|---|
+| One `deliveries` row per group and message | Groups progress independently and can retry one message | Writes grow with the number of groups |
+| `SKIP LOCKED` | Consumers do not block each other | Ordering is not guaranteed across consumers or retries |
+| Receipt per claim | A late consumer cannot ack a message someone else now holds | Clients must send the receipt back |
+| At-least-once delivery | No message is lost when a consumer crashes | Consumers must tolerate duplicates |
+
+## Run
 
 ```bash
-git clone https://github.com/Vedikajadhav/pulsequeue.git
-cd pulsequeue
 docker compose up --build
 ```
 
-API → http://localhost:8001  
-Swagger Docs → http://localhost:8001/docs
+API: http://localhost:8001/docs
 
-## API Reference
+## API
 
-### Create Topic
+| Method | Path | Body |
+|---|---|---|
+| POST | `/api/v1/topics` | `{"name": "payments", "partition_count": 3}` |
+| GET | `/api/v1/topics` | |
+| POST | `/api/v1/topics/{name}/publish` | `{"payload": {"amount": 10}, "idempotency_key": "pay-001"}` |
+| POST | `/api/v1/topics/{name}/consume` | `{"group_name": "billing", "max_messages": 10}` |
+| POST | `/api/v1/messages/ack` | `{"message_id": "...", "group_name": "billing", "receipt": "...", "success": true}` |
+| GET | `/api/v1/topics/{name}/dead-letters` | |
+
+## Test
+
+With PostgreSQL and Redis running and `.env` copied from `.env.example`:
+
 ```bash
-POST /api/v1/topics
-{"name": "payments", "partition_count": 3}
+pip install -r requirements-dev.txt
+pytest
 ```
 
-### Publish Message
-```bash
-POST /api/v1/topics/{name}/publish
-{"payload": {"event": "payment_created"}, "idempotency_key": "pay-001"}
-```
+## Limitations
 
-### Consume Messages
-```bash
-POST /api/v1/topics/{name}/consume
-{"group_name": "payments-service", "max_messages": 10}
-```
-
-### Acknowledge Message
-```bash
-POST /api/v1/messages/ack
-{"message_id": "uuid", "success": true}
-```
-
-## Retry Flow
-
-```
-Message fails ──▶ retry_count + 1
-                        │
-              ┌─────────┴──────────┐
-              │                    │
-        count < 3             count >= 3
-              │                    │
-    retry_after = NOW()      status = failed
-    + 2^n seconds         ──▶ dead_letters table
-              │
-    consume madhe skip
-    until retry_after <= NOW()
-```
-
-## Database Schema
-
-| Table | Purpose |
-|-------|---------|
-| topics | Topic registry with partition config |
-| messages | Message store with status tracking |
-| consumer_groups | Independent consumer group registry |
-| offsets | Per-partition offset tracking |
-| dead_letters | Failed messages after max retries |
+- No authentication
+- Old messages are never deleted
+- Consumers cannot subscribe to a specific partition
+- A new group copies the whole topic history in one transaction
